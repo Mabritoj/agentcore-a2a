@@ -1,6 +1,6 @@
 # Print preflight: an A2A 1.0 project on AgentCore
 
-Status: proposed · Scope: this repo, plus small changes in `ironbear-agentcore` (phases 1 and 3) and `Filacrypt` (phase 4)
+Status: proposed · Scope: this repo, plus small changes in `ironbear-agentcore` (phase 1) and `Filacrypt` (phase 3)
 
 ## 1. Summary
 
@@ -13,7 +13,7 @@ The answer comes from separate agents that talk to each other over the A2A proto
 |---|---|---|
 | `printdesk` | Takes the request, asks the specialists, asks you when needed, writes the plan | Server and client |
 | `filament` | Picks a spool and explains why. Knows filament and nothing else | Server |
-| `printer` (phase 4) | Picks a printer and slot from what is loaded where | Server |
+| `printer` (phase 3) | Picks a printer and slot from what is loaded where | Server |
 
 ### Goals
 
@@ -134,12 +134,14 @@ validates what it sends and what it receives.
 
 | Agent | Model | Bedrock ID (template parameter) |
 |---|---|---|
-| `printdesk` | Claude Sonnet 5.6 | `us.anthropic.claude-sonnet-5-6` |
-| `filament`, `printer` | Claude Haiku 5.5 | `us.anthropic.claude-haiku-5-5` |
+| `printdesk`, `filament`, `printer` | Claude Haiku 5.5 | `us.anthropic.claude-haiku-5-5` |
 
-Both go through the `bedrock-runtime` endpoint with the Anthropic SDK (`AnthropicBedrock`), the endpoint Filacrypt
-already uses. AWS lists both IDs for `us-east-1`. The fallback for Haiku 5.5 is Haiku 4.5, which Filacrypt runs today. It needs different thinking settings
-and an older SDK, so it is a small code change and not only a new ID.
+Each agent has its own model parameter, so one can change without the others. If `printdesk` turns out to need a stronger
+model, the next step up is Claude Sonnet 5.6 (`us.anthropic.claude-sonnet-5-6`).
+
+Calls go through the `bedrock-runtime` endpoint with the Anthropic SDK (`AnthropicBedrock`), the endpoint Filacrypt
+already uses. AWS lists both IDs for `us-east-1`. If the account can't use Haiku 5.5, the fallback is Haiku 4.5, which
+Filacrypt runs today. It needs different thinking settings, so that is a small code change and not only a new ID.
 
 Each agent runs its own tool loop instead of an SDK helper, because the loop has to pause when a question goes back to
 the caller.
@@ -165,11 +167,30 @@ an invalid tool call does the same. `printdesk` treats a failed `filament` task 
 
 | Phase | Source |
 |---|---|
-| 1 to 3 | `sample-spools.json`, about 12 made-up spools chosen to cause questions: one too light, two alike, one that needs drying, one empty |
-| 4 | The caller sends the workspace's spools and printers as a data part. Code passes them on; the model doesn't copy them |
+| 1 and 2 | `sample-spools.json`, about 12 made-up spools chosen to cause questions: one too light, two alike, one that needs drying, one empty |
+| 3 | Filacrypt sends the workspace's spools and printers as a data part. Code passes them on; the model doesn't copy them |
 
-Sending the data with the request means the agents never hold a key to Filacrypt, and can't read a workspace the caller
-can't. The alternative, letting a Filacrypt connection key read inventory, would undo a deliberate limit on those keys.
+**How Filacrypt sends them.** Its chat function already verifies the user, checks that they may see the workspace's
+filament, and reads spools from Filacrypt's own table for its other tools. The new `check_print` tool does the same read
+in code, then puts the result in the A2A message next to the question:
+
+```json
+{ "messageId": "...", "contextId": "...", "role": "ROLE_USER",
+  "parts": [
+    { "text": "Can I print a 240 g bracket in black PETG?" },
+    { "data": { "spools": [ { "spoolId": "7f3a...", "materialType": "PETG", "colorHex": "#1A1A1A",
+                              "remainingWeightG": 900, "status": "stored" } ] } } ] }
+```
+
+- `printdesk` passes the data part on to `filament` in code. Neither model has to repeat it, and `filament`'s
+  `find_spools` tool searches it.
+- Only the fields a preflight needs are sent. Prices, purchase details and notes stay in Filacrypt.
+- Spools are sent once, with the first message, and kept with the task. A follow-up sends only the answer.
+- The agents never hold a key to Filacrypt, and can only see what that user was allowed to see.
+
+The alternative is for `filament` to call Filacrypt's API itself with a connection key. Those keys deliberately can't read
+spools today, so it would need a new permission in Filacrypt, a stored key for each workspace, and a way to know which
+workspace is being asked about. It becomes the better choice if other apps start calling the agents.
 
 ## 5. Repository layout
 
@@ -223,7 +244,7 @@ docs/plan.md
 - **Model access** needs two resources per model: the inference profile, and the foundation model in any region.
 - **Boundaries.** One permissions boundary per runtime role, created by hand like NanoBanana's.
 - **Who the user is.** IAM proves which program is calling, not which person. That is enough while the spools are made up.
-  Phase 3 adds sign-in at the gateway, and in phase 4 Filacrypt checks membership before it sends anything.
+  In phase 3 Filacrypt checks membership before it sends anything, and passes on who the user is.
 
 ## 7. Phases
 
@@ -233,7 +254,7 @@ Each phase ends with something that runs.
 
 | Check | How | If it fails |
 |---|---|---|
-| Your account may use both models | One `bedrock-runtime` call each with the AWS CLI | Request access, or fall back as in section 4 |
+| Your account may use Haiku 5.5 | One `bedrock-runtime` call with the AWS CLI | Request access, or fall back as in section 4 |
 | `docker build` for arm64 works where you build by hand | NanoBanana's Dockerfile | Use the pipeline only |
 
 ### Phase 1: two agents that talk
@@ -262,9 +283,26 @@ For the refusal test, use an identity with only the caller policy: an admin's ow
 | 2.5 | A set of about 20 requests with expected outcomes | It runs with one command and reports a score |
 
 `a2a-sdk` has stores for memory and SQL only, so 2.2 writes a small DynamoDB `TaskStore` (save, get, list, delete). Use
-2.5 to decide whether `printdesk` can run on Haiku.
+2.5 to decide whether Haiku is good enough for `printdesk`.
 
-### Phase 3: A2A through a gateway
+### Phase 3: real spools, in Filacrypt
+
+| # | Story | Done when |
+|---|---|---|
+| 3.1 | Agents accept spools and printers as a data part | Sample data is used only when none is sent |
+| 3.2 | `printer` agent | The plan names a printer and slot, and says when a spool has to be moved |
+| 3.3 | A `check_print` tool in Filacrypt's chat, calling `printdesk` over A2A | It answers in the app with real spools |
+| 3.4 | Follow-up questions in the chat | Answering in the chat continues the same task |
+| 3.5 | Tasks belong to a user | One user can't read or continue another's task |
+
+Filacrypt's chat function calls `printdesk` directly with its own IAM role; it doesn't need a gateway. The chat keeps no
+state on the server, so 3.4 has to carry the open task's ID with the conversation. That
+function times out after 60 seconds, so measure a whole preflight at the end of phase 2.
+
+### Phase 4 (optional): A2A through a gateway
+
+Nothing else needs this. It is worth doing to learn A2A through a gateway, or if people without AWS credentials should
+call `printdesk` from outside Filacrypt. For sign-in alone, Runtime can check Cognito tokens itself.
 
 Runtime targets can't be added to a gateway of the MCP protocol type, so this is a **second gateway**, in
 `ironbear-agentcore` beside the first and using the same user pool. It forwards A2A messages unchanged at
@@ -272,27 +310,14 @@ Runtime targets can't be added to a gateway of the MCP protocol type, so this is
 
 | # | Story | Done when |
 |---|---|---|
-| 3.1 | Try it by hand: gateway, Runtime target, 1.0 call | We know whether the version header, the card and streaming get through |
-| 3.2 | The gateway, its role and logs as a nested stack, with exports | It deploys with the existing pipeline |
-| 3.3 | `printdesk` as its target | A signed-in user can run a preflight; anyone else is refused |
-| 3.4 | Sign-in for the command-line client | `login` opens the existing sign-in page |
-| 3.5 | Tasks belong to the signed-in user | One user can't read another's task |
+| 4.1 | Try it by hand: gateway, Runtime target, 1.0 call | We know whether the version header, the card and streaming get through |
+| 4.2 | The gateway, its role and logs as a nested stack, with exports | It deploys with the existing pipeline |
+| 4.3 | `printdesk` as its target | A signed-in user can run a preflight; anyone else is refused |
+| 4.4 | Sign-in for the command-line client | `login` opens the existing sign-in page |
 
-Known questions for 3.1: the card advertises the runtime's own address, so a client that follows it would go around the
+Known questions for 4.1: the card advertises the runtime's own address, so a client that follows it would go around the
 gateway; AWS documents only `POST` for a Runtime target, so the card may not be readable through it; the target has its
 own list of headers to pass on (10 at most); and `printdesk` needs a trusted way to learn who the user is.
-
-### Phase 4: real spools, in Filacrypt
-
-| # | Story | Done when |
-|---|---|---|
-| 4.1 | Agents accept spools and printers as a data part | Sample data is used only when none is sent |
-| 4.2 | `printer` agent | The plan names a printer and slot, and says when a spool has to be moved |
-| 4.3 | A `check_print` tool in Filacrypt's chat, calling `printdesk` over A2A | It answers in the app with real spools |
-| 4.4 | Follow-up questions in the chat | Answering in the chat continues the same task |
-
-Filacrypt's chat function calls `printdesk` directly with its own IAM role; it doesn't need the gateway. That
-function times out after 60 seconds, so measure a whole preflight at the end of phase 2.
 
 ### Later, if wanted
 
@@ -317,11 +342,11 @@ function times out after 60 seconds, so measure a whole preflight at the end of 
 | Risk | Confidence | Answer |
 |---|---|---|
 | 1.0 fails somewhere on Runtime | Low risk. One user reports testing the header allowlist on a deployed runtime; AWS's docs neither mention the header nor show 1.0 | Prove it in 1.7 before anything else |
-| The gateway doesn't carry 1.0 cleanly | Unknown | 3.1 decides. Phase 4 doesn't depend on phase 3 |
-| The account can't use one of the models | Low risk. AWS lists both, but account access is separate | Phase 0, with a fallback |
+| The gateway doesn't carry 1.0 cleanly | Unknown | 4.1 decides. Nothing else depends on it |
+| The account can't use Haiku 5.5 | Low risk. AWS lists it, but account access is separate | Phase 0, with a fallback |
 | The model asks too much, or picks without asking | Likely at first | The request set in 2.5, and code checks on what it submits |
 | `a2a-sdk` changes quickly (six minor or patch releases since October 2026) | High | Pin exact versions and upgrade on purpose |
-| A preflight is too slow for the chat (60 second limit) | Unknown | Measure in phase 2. Haiku in `printdesk`, or a reply that arrives later |
+| A preflight is too slow for the chat (60 second limit) | Unknown | Measure in phase 2. If it is, send the reply when it is ready |
 
 ## 10. What was checked, and how
 
@@ -339,9 +364,14 @@ function times out after 60 seconds, so measure a whole preflight at the end of 
 | Model IDs, endpoint and region | AWS model cards for [Sonnet 5.6](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-5-6.html) and [Haiku 5.5](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-5-5.html) |
 | Anything on a deployed runtime | **Not tried yet** |
 
-## 11. Decisions to confirm
+## 11. Decisions
 
-1. **Models:** Sonnet 5.6 for `printdesk`, Haiku 5.5 for the specialists.
-2. **Real data arrives with the request** instead of giving the agents a Filacrypt key.
-3. **The second gateway lives in `ironbear-agentcore`**, since that repo owns shared infrastructure.
-4. **Two images and two ECR repositories**, one per agent.
+Made:
+
+1. **Haiku 5.5 for every agent**, with test requests in 2.5 to check that it is good enough.
+2. **No gateway** unless phase 4 is wanted.
+
+To confirm:
+
+1. **Filacrypt sends the spools with the request**, instead of giving the agents a key (section 4). Needed by phase 3.
+2. **Two images and two ECR repositories**, one per agent. Needed by phase 1.
