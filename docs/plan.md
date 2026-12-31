@@ -91,12 +91,23 @@ RequestHeaderConfiguration:
     - A2A-Extensions
 ```
 
+The header is not on AWS's list of restricted headers, so it can be allowlisted. AWS's own A2A guide still shows 0.3
+throughout (`a2a-sdk` 0.3, `message/send`), so don't copy its examples.
+
 ### Sessions
 
 AgentCore sends all calls with the same session ID to the same container. The caller creates a UUID for a conversation
 and uses it as both the A2A `contextId` and the `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` header (33 characters or
 more, which a UUID is). `printdesk` does the same with a second UUID for `filament`. In phase 1 this is what lets a
 follow-up find its task in memory. From phase 2 it only saves a cold start.
+
+### Errors from the platform
+
+Two behaviors that A2A clients don't handle on their own, so the shared client in `common/` does:
+
+- **409 while a session starts or stops.** AWS says to retry after a short, growing delay.
+- **Real HTTP status codes.** Runtime returns errors such as 404, 409 and 429 with the JSON-RPC error in the body, where
+  A2A normally answers 200. The client reads the body before giving up.
 
 ### What the agents exchange
 
@@ -124,10 +135,10 @@ validates what it sends and what it receives.
 | Agent | Model | Bedrock ID (template parameter) |
 |---|---|---|
 | `printdesk` | Claude Sonnet 5.6 | `us.anthropic.claude-sonnet-5-6` |
-| `filament`, `printer` | Claude Haiku 5.5 | `us.anthropic.claude-haiku-5-5`, to be confirmed in phase 0 |
+| `filament`, `printer` | Claude Haiku 5.5 | `us.anthropic.claude-haiku-5-5` |
 
 Both go through the `bedrock-runtime` endpoint with the Anthropic SDK (`AnthropicBedrock`), the endpoint Filacrypt
-already uses. The fallback for Haiku 5.5 is Haiku 4.5, which Filacrypt runs today. It needs different thinking settings
+already uses. AWS lists both IDs for `us-east-1`. The fallback for Haiku 5.5 is Haiku 4.5, which Filacrypt runs today. It needs different thinking settings
 and an older SDK, so it is a small code change and not only a new ID.
 
 Each agent runs its own tool loop instead of an SDK helper, because the loop has to pause when a question goes back to
@@ -222,7 +233,7 @@ Each phase ends with something that runs.
 
 | Check | How | If it fails |
 |---|---|---|
-| Both models answer on `bedrock-runtime` | One call each with the AWS CLI | Request access, or fall back as in section 4 |
+| Your account may use both models | One `bedrock-runtime` call each with the AWS CLI | Request access, or fall back as in section 4 |
 | `docker build` for arm64 works where you build by hand | NanoBanana's Dockerfile | Use the pipeline only |
 
 ### Phase 1: two agents that talk
@@ -255,8 +266,9 @@ For the refusal test, use an identity with only the caller policy: an admin's ow
 
 ### Phase 3: A2A through a gateway
 
-A gateway with Runtime targets has to be created without the MCP protocol type, so this is a **second gateway**, in
-`ironbear-agentcore` beside the first and using the same user pool.
+Runtime targets can't be added to a gateway of the MCP protocol type, so this is a **second gateway**, in
+`ironbear-agentcore` beside the first and using the same user pool. It forwards A2A messages unchanged at
+`/<target>/invocations`, and supports streaming.
 
 | # | Story | Done when |
 |---|---|---|
@@ -267,7 +279,8 @@ A gateway with Runtime targets has to be created without the MCP protocol type, 
 | 3.5 | Tasks belong to the signed-in user | One user can't read another's task |
 
 Known questions for 3.1: the card advertises the runtime's own address, so a client that follows it would go around the
-gateway; the target has a separate list of headers to pass on; and `printdesk` needs a trusted way to learn who the user is.
+gateway; AWS documents only `POST` for a Runtime target, so the card may not be readable through it; the target has its
+own list of headers to pass on (10 at most); and `printdesk` needs a trusted way to learn who the user is.
 
 ### Phase 4: real spools, in Filacrypt
 
@@ -293,7 +306,7 @@ function times out after 60 seconds, so measure a whole preflight at the end of 
 
 | Level | What | Needs AWS |
 |---|---|---|
-| Unit | Spool search, weight margin, schemas, signing, task store | No |
+| Unit | Spool search, weight margin, schemas, signing, 409 retry, task store | No |
 | Protocol | Both agents in one process with a fake model: question, resume, unknown task, 0.3 call, missing header, failed specialist | No |
 | Image | The container starts, serves its card and answers a 1.0 call. Runs in the pipeline before the push | No |
 | Deployed | Story 1.7 as a script, run by hand after a deploy | Yes |
@@ -303,9 +316,9 @@ function times out after 60 seconds, so measure a whole preflight at the end of 
 
 | Risk | Confidence | Answer |
 |---|---|---|
-| 1.0 fails somewhere on Runtime | Low risk. One user reports testing the header allowlist on a deployed runtime; AWS has not documented it that we found | Prove it in 1.7 before anything else |
+| 1.0 fails somewhere on Runtime | Low risk. One user reports testing the header allowlist on a deployed runtime; AWS's docs neither mention the header nor show 1.0 | Prove it in 1.7 before anything else |
 | The gateway doesn't carry 1.0 cleanly | Unknown | 3.1 decides. Phase 4 doesn't depend on phase 3 |
-| Haiku 5.5 isn't available to the account | Unknown | Phase 0, with a fallback |
+| The account can't use one of the models | Low risk. AWS lists both, but account access is separate | Phase 0, with a fallback |
 | The model asks too much, or picks without asking | Likely at first | The request set in 2.5, and code checks on what it submits |
 | `a2a-sdk` changes quickly (six minor or patch releases since October 2026) | High | Pin exact versions and upgrade on purpose |
 | A preflight is too slow for the chat (60 second limit) | Unknown | Measure in phase 2. Haiku in `printdesk`, or a reply that arrives later |
@@ -320,7 +333,10 @@ function times out after 60 seconds, so measure a whole preflight at the end of 
 | Runtime drops the header unless it is allowlisted | [Issue 591](https://github.com/aws/bedrock-agentcore-starter-toolkit/issues/591), opened by an outside contributor who tested it on a deployed runtime. Not tried here |
 | Runtime supports the `A2A` protocol on port 9000, and has a card operation | AWS SDK service model, and the CloudFormation schema for the protocol |
 | CloudFormation supports the allowlist and Runtime targets on a gateway | CloudFormation schema |
-| A gateway for Runtime targets can't use the MCP protocol type | AWS docs, seen only as a search excerpt. Confirm in 3.1 |
+| A gateway for Runtime targets can't use the MCP protocol type, and streams | [AWS docs](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-target-http-runtime.html) |
+| 409 retries and HTTP status codes | [AWS docs](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-a2a-protocol-contract.html) |
+| Sessions keep one container until 15 minutes idle or 8 hours, by default | [AWS docs](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-sessions.html) |
+| Model IDs, endpoint and region | AWS model cards for [Sonnet 5.6](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-5-6.html) and [Haiku 5.5](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-5-5.html) |
 | Anything on a deployed runtime | **Not tried yet** |
 
 ## 11. Decisions to confirm
